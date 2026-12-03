@@ -496,12 +496,12 @@ class QDSSDump():
             if mapping.mapped and size != 0:
                 if start in range(mapping.virt_start, mapping.virt_end):
                     dump_size = min(size, mapping.virt_end - start + 1)
-                    pyh_start = mapping.phys_start + (start - mapping.virt_start)
+                    #pyh_start lower 12 bit is PTE flag, so mask the flag.
+                    pyh_start = (mapping.phys_start & 0xFFFFFFFFF000) + (start - mapping.virt_start)
                     it = range(pyh_start, pyh_start + dump_size)
                     size = size - dump_size
                     start = start + dump_size
-                    #pyh_start lower 12 bit is PTE flag, so mask the flag.
-                    tmc_etr.write(ram_dump.read_physical((it[0] & 0xFFFFFFFFF000), len(it)))
+                    tmc_etr.write(ram_dump.read_physical((it[0]), len(it)))
         if pyh_start is None:
             return False
         else:
