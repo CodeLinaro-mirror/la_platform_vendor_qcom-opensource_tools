@@ -927,9 +927,12 @@ class RamDump():
             'sizeof':{}, 'unwindsym':{}
         }
         self.ko_file_dict = {}
+        self.ko_dir_vermagic_match = {}
+        self.ko_dirs = set()
         self.ko_text_address_dict = {}
         self.dump = None
         self.zram_parser_override = options.zram_parser_override
+        self.dcp_elf = options.dcp_elf
 
         if gdb_ndk_path:
             self.gdbmi = gdbmi.GdbMI(self.gdb_ndk_path, self.vmlinux,
@@ -1452,7 +1455,7 @@ class RamDump():
         if self.gdbmi_hyp:
             self.gdbmi_hyp.close()
 
-    def open_file(self, file_name, mode='wt'):
+    def open_file(self, file_name, mode='wt', encoding=None):
         """Open a file in the out directory.
 
         Example:
@@ -1466,7 +1469,10 @@ class RamDump():
             dir_path = os.path.dirname(file_path)
             if not os.path.exists(dir_path) and ('w' in mode or 'a' in mode):
                 os.makedirs(dir_path)
-            f = open(file_path, mode)
+            if encoding is None:
+                f = open(file_path, mode)
+            else:
+                f = open(file_path, mode, encoding=encoding)
         except:
             print_out_str('Could not open path {0}'.format(file_path))
             print_out_str('Do you have write/read permissions on the path?')
@@ -2019,17 +2025,7 @@ class RamDump():
                         startup_script.write('sYmbol.AUTOLOAD.CHECKCOMMAND  ' + '"do /opt/t32/demo/arm/kernel/linux/etc/gdb/gdb_autoload.cmm"' + '\n')
                         startup_script.write(')\n')
                 if self.module_table.sym_path_list:
-                    # Recursively find all subdirectories containing .ko files and add to y.spath
-                    ko_dirs = set()
-                    for path in self.module_table.sym_path_list:
-                        if not os.path.exists(path):
-                            continue
-                        for root, dirs, files in os.walk(path):
-                            for f in files:
-                                if f.endswith(".ko"):
-                                    ko_dirs.add(root)
-                                    break
-                    for ko_dir in sorted(ko_dirs):
+                    for ko_dir in sorted(self.ko_dirs):
                         startup_script.write("y.spath +=  " +'"{0}"'.format(ko_dir)+ '\n')
                 else:
                     startup_script.write('sYmbol.SourcePATH.Set ' + '"' + mod_dir + '"' + "\n")
@@ -2145,6 +2141,8 @@ class RamDump():
 
     @parser_util.time_cost
     def determine_kaslr_offset(self):
+        # loads self.linux_banner, which validate_phys_offset() and determine_phys_offset() need
+        self.get_kernel_version()
         if self.svm:
             self.kaslr_addr = None
             if self.svm_kaslr_offset:
@@ -2170,7 +2168,7 @@ class RamDump():
             __kaslr_offset = None
             if self.kaslr_offset is not None:
                 __kaslr_offset = self.kaslr_offset
-            elif not self.is_config_defined("CONFIG_RANDOMIZE_BASE"):
+            elif self.config_dict and not self.is_config_defined("CONFIG_RANDOMIZE_BASE"):
                 __kaslr_offset = 0x0
                 print_out_str('!!!! Kaslr feature is not enabled.')
             else:
@@ -2185,11 +2183,14 @@ class RamDump():
                         __kaslr_offset = self.read_u64(self.kaslr_addr + 4, False)
                         if __kaslr_offset:
                             print_out_str(f"&kaslr_offset=0x{self.kaslr_addr:x} kaslr_offset=0x{__kaslr_offset:x}")
+            probe_mmu = False
             try:
                 self.kaslr_offset, self.kimage_voffset = self.validate_phys_offset(self.phys_offset, __kaslr_offset)
+                probe_mmu = True
             except:
-                print_out_str("Traverse DDR to find out correct kaslr_offset and phys_offset, it may take a little time to do!!")
+                print_out_str("Search DDR to find out correct kaslr_offset and phys_offset, it may take a little time to do!!")
                 hasFound, kaslr_offset, kimage_voffset, phys_offset = self.determine_phys_offset()
+                probe_mmu = hasFound
                 if hasFound:
                     self.kaslr_offset = kaslr_offset
                     self.kimage_voffset = kimage_voffset
@@ -2204,8 +2205,164 @@ class RamDump():
                             if uefi_magic == 0x75656669:
                                 print_out_str("!!!look like early boot crash")
                                 sys.exit(1)
+            if probe_mmu:
+                self.probe_pgtable_config()
 
+    # (page_shift, va_bits) combinations to try, most common first; combinations the Armv8MMU
+    # walker cannot handle simply fail the walk and are skipped
+    ARM64_MMU_PROBE_CONFIGS = [(12, 39), (12, 48), (14, 47), (14, 48), (16, 48), (16, 52), (12, 52)]
+
+    def probe_pgtable_config(self):
+        '''
+        If any of CONFIG_ARM64_VA_BITS, CONFIG_PAGE_SHIFT (CONFIG_ARM64_PAGE_SHIFT) and
+        CONFIG_PGTABLE_LEVELS is missing from vmlinux, the corresponding value is only a default.
+        Walk swapper_pg_dir from the dump with every plausible combination (values defined in
+        the config stay fixed) and keep the first one that maps kernel image symbols to the
+        physical addresses implied by the determined kaslr_offset/kimage_voffset.
+        '''
+        if not self.arm64 or self.s2_walk or self.minidump:
+            return
+        page_shift_known = (self.get_config_val("CONFIG_PAGE_SHIFT") is not None or
+                            self.get_config_val("CONFIG_ARM64_PAGE_SHIFT") is not None)
+        va_bits_known = self.is_config_defined("CONFIG_ARM64_VA_BITS")
+        levels_known = self.is_config_defined("CONFIG_PGTABLE_LEVELS")
+        if page_shift_known and va_bits_known and levels_known:
+            return
+        swapper_va = self.address_of('swapper_pg_dir')
+        if swapper_va is None:
+            return
+        vas = [self.address_of(s) for s in ('_stext', 'linux_banner', 'swapper_pg_dir')]
+        vas = [va + self.kaslr_offset for va in vas if va is not None]
+        swapper_pa = swapper_va + self.kaslr_offset - self.kimage_voffset
+        saved = (self.page_shift, self.va_bits, self.pgtable_levels, self.vabits_actual)
+        combos = [(self.page_shift, self.va_bits)] + self.ARM64_MMU_PROBE_CONFIGS
+        for page_shift, va_bits in dict.fromkeys(combos):
+            if page_shift_known and page_shift != saved[0]:
+                continue
+            if va_bits_known and va_bits != saved[1]:
+                continue
+            # ARM64_HW_PGTABLE_LEVELS(va_bits)
+            levels = (va_bits - 4) // (page_shift - 3)
+            if levels_known and levels != saved[2]:
+                continue
+            self.page_shift = page_shift
+            self.va_bits = va_bits
+            self.pgtable_levels = levels
+            self.vabits_actual = self.get_vabits_actual()
+            page_mask = (1 << page_shift) - 1
+            try:
+                mmu = Armv8MMU(self, ttbr=swapper_pa)
+                ok = all(mmu.page_table_walk(va & ~page_mask) == (va & ~page_mask) - self.kimage_voffset
+                         for va in vas)
+            except Exception:
+                ok = False
+            if ok:
+                print_out_str(f"Probed MMU config from swapper_pg_dir: page_shift {self.page_shift}, "
+                              f"va_bits {self.va_bits}, pgtable_levels {self.pgtable_levels}")
+                return
+        self.page_shift, self.va_bits, self.pgtable_levels, self.vabits_actual = saved
+        print_out_str(f"!!! Probe MMU config failed, keep page_shift {self.page_shift}, "
+                      f"va_bits {self.va_bits}, pgtable_levels {self.pgtable_levels}")
+
+    # Physical alignments tried for _text, coarse to fine; each pass skips what a coarser one checked
+    KIMAGE_ALIGNS = (0x200000, 0x80000, 0x10000, 0x8000)
+    # The scan is bound by the latency of small reads on network shares, not by the CPU
+    KIMAGE_SCAN_WORKERS = 32
+    KIMAGE_SCAN_BATCH = 2048
+    # Segments smaller than this (IMEM etc.) cannot hold the image and are scanned last
+    KIMAGE_MIN_SEGMENT = 0x2000000
+
+    @parser_util.time_cost
     def determine_phys_offset(self):
+        '''
+        Find the physical address of _text by probing linux_banner: _text_pa + (linux_banner - _text)
+        must hold the banner string, so for every aligned candidate only the banner bytes are read,
+        and only candidates whose banner matches go through validate_phys_offset().
+        Each worker thread reads through its own unbuffered file handle (no os.pread on Windows).
+        Returns (found, kaslr_offset, kimage_voffset, phys_offset).
+        '''
+        if (self.reduceddump or self.minidump or self.fragmented_s2 or not self.arm64
+                or not self.linux_banner or self.__linux_banner_va is None):
+            return self.traverse_phys_offset()
+        segs = [(start, end - start + 1, path) for _, start, end, path in self.ebi_files if path]
+        if not segs:
+            print_out_str("No ddr file found!! check if there is DDRCSxxx.bin in your dumps")
+            return False, 0, 0, 0
+        # Android/ABL dumps keep the image in the first DDR bin, UEFI ones usually in the high bins
+        big = sorted(s for s in segs if s[1] >= self.KIMAGE_MIN_SEGMENT)
+        small = sorted(s for s in segs if s[1] < self.KIMAGE_MIN_SEGMENT)
+        order = big[:1] + big[:0:-1] + small
+
+        needle = self.linux_banner[:64].encode('ascii', 'ignore')
+        banner_off = self.__linux_banner_va - self.__kimage_vaddr_va
+        stop = threading.Event()
+        local = threading.local()
+        handles = []
+        handles_lock = threading.Lock()
+
+        def probe(path, base, offsets, coarser):
+            fh = getattr(local, 'fh', None)
+            if fh is None or local.path != path:
+                if fh is not None:
+                    fh.close()
+                fh = local.fh = open(path, 'rb', buffering=0)
+                local.path = path
+                with handles_lock:
+                    handles.append(fh)
+            hits = []
+            for off in offsets:
+                if stop.is_set():
+                    break
+                text_pa = base + off - banner_off
+                if coarser and text_pa % coarser == 0:
+                    continue
+                fh.seek(off)
+                if fh.read(len(needle)) == needle:
+                    hits.append(text_pa)
+            return hits
+
+        from concurrent import futures
+        tried = set()
+        coarser = 0
+        executor = futures.ThreadPoolExecutor(self.KIMAGE_SCAN_WORKERS)
+        try:
+            for align in self.KIMAGE_ALIGNS:
+                tasks = []
+                count = 0
+                for base, size, path in order:
+                    # text_pa = base + off - banner_off must be a multiple of align
+                    offsets = range((banner_off - base) % align, size - len(needle) + 1, align)
+                    count += len(offsets)
+                    for i in range(0, len(offsets), self.KIMAGE_SCAN_BATCH):
+                        tasks.append(executor.submit(probe, path, base,
+                                                     offsets[i:i + self.KIMAGE_SCAN_BATCH], coarser))
+                print_out_str(f"Search linux_banner with _text aligned to 0x{align:x}, {count} probes")
+                for task in futures.as_completed(tasks):
+                    for text_pa in task.result():
+                        if text_pa in tried:
+                            continue
+                        tried.add(text_pa)
+                        try:
+                            kaslr_offset, kimage_voffset = self.validate_phys_offset(text_pa)
+                        except Exception:
+                            print_out_str(f"candidate _text 0x{text_pa:x} rejected")
+                            continue
+                        banner_pa = text_pa + banner_off
+                        where = next((os.path.basename(p) for b, n, p in order if b <= banner_pa < b + n), "?")
+                        print_out_str(f"linux_banner found at 0x{banner_pa:x} in {where}, _text at 0x{text_pa:x}")
+                        stop.set()
+                        for t in tasks:
+                            t.cancel()
+                        return True, kaslr_offset, kimage_voffset, text_pa
+                coarser = align
+        finally:
+            stop.set()
+            executor.shutdown(wait=True)
+            for fh in handles:
+                fh.close()
+        return False, 0, 0, 0
+
+    def traverse_phys_offset(self):
         fdtuple = namedtuple("FDTuple", ["base", "end", "path"])
         bfiles = []
         if self.reduceddump:
@@ -2235,6 +2392,7 @@ class RamDump():
         self.executor = futures.ThreadPoolExecutor(max_workers)
         self.enable_multithread(max_workers, self.executor._thread_name_prefix)
         lock = threading.Lock()
+        self.__kaslr_found = False
         threads = [self.executor.submit(self.traverse_file_thread, _bfile, lock) for _bfile in bfiles]
 
         for future in futures.as_completed(threads):
@@ -2260,16 +2418,13 @@ class RamDump():
         to find out correct kaslr_offset and kimage_voffset
         _bfile: FDTuple type argument
         '''
-        phys_base = _bfile.base & 0xfffff0000
+        phys_base = (_bfile.base + 0xffff) & ~0xffff
         phys_end = _bfile.end
         for min_image_align in [0x00200000, 0x00080000, 0x00008000]:
             kimage_load_addr = phys_base
             while (kimage_load_addr < phys_end):
-                try:
-                    if self.__kaslr_found: # kaslr was found by other threads, cancel this thread
-                        return False, 0, 0, 0
-                except:
-                    pass
+                if self.__kaslr_found: # kaslr was found by other threads, cancel this thread
+                    return False, 0, 0, 0
 
                 try:
                     kaslr_offset, kimage_voffset = self.validate_phys_offset(kimage_load_addr)
@@ -2937,7 +3092,55 @@ class RamDump():
                     self.lookup_table.append(sym)
         self.lookup_table.sort()
 
+    @staticmethod
+    def vermagic_key(vermagic):
+        # (kernel version, page size) of a vermagic string
+        release = vermagic.strip().split(' ')[0]
+        m = re.match(r'^(\d+\.\d+\.\d+(?:-android\d+-\d+)?)', release)
+        version = m.group(1) if m else release
+        m = re.search(r'-(\d+k)$', release)
+        return (version, m.group(1) if m else '4k')
+
+    def kernel_vermagic_key(self, kernel_vermagic):
+        version, page = self.vermagic_key(kernel_vermagic)
+        if self.get_config_val('CONFIG_PAGE_SHIFT') or self.get_config_val('CONFIG_ARM64_PAGE_SHIFT'):
+            page = '{0}k'.format(self.get_page_size() >> 10)
+        return (version, page)
+
+    def vermagic_match(self, kernel_vermagic, ko_vermagic):
+        if ko_vermagic == kernel_vermagic:
+            return 2
+        if self.vermagic_key(ko_vermagic) == self.kernel_vermagic_key(kernel_vermagic):
+            return 1
+        return 0
+
+    def get_ko_vermagic(self, filepath):
+        with open(filepath, 'rb') as f:
+            try:
+                modinfo = ELFFile(f).get_section_by_name('.modinfo')
+                if modinfo is None:
+                    return None
+                for entry in modinfo.data().split(b'\0'):
+                    if entry.startswith(b'vermagic='):
+                        return entry[len(b'vermagic='):].decode('ascii', 'ignore')
+            except OSError:
+                raise
+            except Exception:
+                pass
+        return None
+
     def traverse_module(self):
+        try:
+            kernel_vermagic = self.read_cstring('vermagic', 256, allow_elf=True)
+        except Exception:
+            kernel_vermagic = None
+        if not kernel_vermagic:
+            print_out_str('kernel vermagic not readable: ko folders are not checked')
+        # vermagic is checked on one ko per directory (e.g. 4k vs 16k-mode builds)
+        dir_vermagic_match = self.ko_dir_vermagic_match
+        skipped_dirs = []
+        compatible_dirs = []
+        unreadable_kos = []
         for path in self.module_table.sym_path_list:
             def on_file(file):
                 if file.endswith('.ko.unstripped'):
@@ -2946,6 +3149,26 @@ class RamDump():
                     name = file[:-len('.ko')]
                 else:
                     return
+
+                if kernel_vermagic:
+                    ko_dir = os.path.dirname(file)
+                    if ko_dir not in dir_vermagic_match:
+                        try:
+                            ko_vermagic = self.get_ko_vermagic(file)
+                        except OSError as err:
+                            unreadable_kos.append(file)
+                            return
+                        if ko_vermagic is not None:
+                            level = self.vermagic_match(kernel_vermagic, ko_vermagic)
+                            dir_vermagic_match[ko_dir] = level > 0
+                            if level == 0:
+                                skipped_dirs.append((ko_dir, ko_vermagic))
+                            elif level == 1:
+                                compatible_dirs.append((ko_dir, ko_vermagic))
+                    if not dir_vermagic_match.get(ko_dir, True):
+                        return
+                if file.endswith('.ko'):
+                    self.ko_dirs.add(os.path.dirname(file))
 
                 name = os.path.basename(name).replace("-", "_")
                 old_ko = self.ko_file_dict.get(name)
@@ -2965,6 +3188,17 @@ class RamDump():
                 self.ko_file_dict[name] = file
                 self.ko_file_names.append(name)
             self.walk_depth(path, on_file)
+
+        if skipped_dirs or compatible_dirs or unreadable_kos:
+            print_out_str('kernel vermagic: "{0}"'.format(kernel_vermagic))
+        for label, dirs in (('compatible', compatible_dirs), ('skipped', skipped_dirs)):
+            counts = {}
+            for ko_dir, ko_vermagic in dirs:
+                counts[ko_vermagic] = counts.get(ko_vermagic, 0) + 1
+            for ko_vermagic, n in counts.items():
+                print_out_str('{0} vermagic "{1}": {2} folder(s)'.format(label, ko_vermagic, n))
+        if unreadable_kos:
+            print_out_str('{0} ko file(s) could not be opened, skipped'.format(len(unreadable_kos)))
 
     def win_safe_name_for_path(self, name: str) -> str:
         """
@@ -3680,7 +3914,7 @@ class RamDump():
         chunk = None
         idx = bisect.bisect_right(self.ebi_file_starts, addr) - 1
         if idx >= 0:
-            fd, start, end, path  = self.ebi_files[idx]
+            fd, start, end, path  = ebi_files[idx]
             if start <= addr <= end:
                 available = end - addr + 1
                 read_len = min(length, available)
@@ -3725,7 +3959,7 @@ class RamDump():
             page_data = b''
             idx = bisect.bisect_right(self.ebi_file_starts, addr) - 1
             if idx >= 0:
-                fd, start, end, path  = self.ebi_files[idx]
+                fd, start, end, path  = ebi_files[idx]
                 if start <= page_base <= end:
                     offset = page_base - start
                     available = end - page_base + 1
@@ -3922,7 +4156,9 @@ class RamDump():
                 addr_or_name += pcpu_offset + self.per_cpu_offset(cpu)
             addr = self.virt_to_phys(addr_or_name)
             if allow_elf and addr is None:
-                s = self.gdbmi.read_memory(addr_or_name, '{}+{}'.format(addr_or_name, max_length))
+                va = self.resolve_virt(addr_or_name)
+                if va is not None:
+                    s = self.gdbmi.read_memory('0x{:x}'.format(va), '0x{:x}'.format(va + max_length))
         if not s:
             s = self.read_physical(addr, max_length)
         if s is not None:
@@ -3966,7 +4202,9 @@ class RamDump():
                 per_cpu_string = ' with per-cpu offset of ' + hex(pcpu_offset)
             addr = self.virt_to_phys(addr_or_name)
             if allow_elf and addr is None:
-                s = self.gdbmi.read_memory(addr_or_name, '{}+{}'.format(addr_or_name, struct.calcsize(format_string)))
+                va = self.resolve_virt(addr_or_name)
+                if va is not None:
+                    s = self.gdbmi.read_memory('0x{:x}'.format(va), '0x{:x}'.format(va + struct.calcsize(format_string)))
         if not s:
             s = self.read_physical(addr, struct.calcsize(format_string))
         if (s is None) or (s == ''):
@@ -4095,6 +4333,10 @@ class RamDump():
         return (self.available_cores)
 
     def is_thread_info_in_task(self):
+        # No kernel config could be read (e.g. no IKCONFIG): probe the layout,
+        # thread_info is embedded in task_struct iff it has a thread_info member
+        if not self.config_dict:
+            return self.field_offset('struct task_struct', 'thread_info') is not None
         return self.is_config_defined('CONFIG_THREAD_INFO_IN_TASK')
 
     def get_thread_info_addr(self, task_addr):
