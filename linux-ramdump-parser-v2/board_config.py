@@ -131,6 +131,22 @@ class BoardHamoa(Board):
         self.imem_file_name = 'OCIMEM.BIN'
         self.arm_smmu_v12 = True
 
+class BoardPurwa(Board):
+    def __init__(self, socid):
+        super(BoardPurwa, self).__init__()
+        self.socid = socid
+        self.board_num = "purwa"
+        self.cpu = 'ARMv9-A'
+        self.ram_start = 0x80000000
+        self.smem_addr = 0x7FE00000
+        self.smem_addr_buildinfo = 0x7FE09c98
+        self.phys_offset = 0xA8000000
+        self.imem_start = 0x14680000
+        self.kaslr_addr = 0x146aa6d0
+        self.wdog_addr = 0x146aa658
+        self.imem_file_name = 'OCIMEM.BIN'
+        self.arm_smmu_v12 = True
+
 class BoardKaanapali(Board):
     def __init__(self, socid):
         super(BoardKaanapali, self).__init__()
@@ -276,6 +292,9 @@ BoardHamoa(socid=615)
 BoardHamoa(socid=616)
 BoardHamoa(socid=709)
 BoardHamoa(socid=710)
+BoardPurwa(socid=635)
+BoardPurwa(socid=711)
+BoardPurwa(socid=799)
 BoardKaanapali(socid=660)
 BoardKaanapali(socid=661)
 BoardKaanapali(socid=730)
